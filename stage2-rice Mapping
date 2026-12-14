@@ -1,0 +1,120 @@
+// 1. Configuration & Asset Paths
+var CONFIG = {
+  year: 2020,
+  gridAsset: 'projects/ee-earthpaper/assets/Paper-crossBridge-USA2China/studyArea/HLJ_NoDXAL_Grid_8x8',
+  sampleFeatAsset: 'projects/ee-earthpaper/assets/Paper-crossBridge-USA2China/PseudoSamples_HLJ_Grid8x8_CA_2020_Features',
+  croplandAsset: 'projects/ee-openscidataset/assets/A_LULC_DataSet/CAS_LULC/LULC_CAS_2020',
+  yuRefAsset: 'projects/ee-openscidataset/assets/B_Crop_DataSet/chinaCrop_ESSD2026_Yu_2018To2021/chinaCCOM_Yu_2020',
+  exportAssetId: 'projects/ee-earthpaper/assets/Paper-crossBridge-USA2China/HLJ_NoDXAL_RiceProb_Stage2_CA_2020',
+  probThreshold: 50
+};
+
+var HLSL30_BANDS = ['B2', 'B3', 'B4', 'B5', 'B6', 'B7'];
+var STD_NAMES    = ['B01_blue', 'B02_green', 'B03_red', 'B04_nir', 'B05_swir1', 'B06_swir2'];
+var CLA_BANDS    = [
+  'B01_blue', 'B02_green', 'B03_red', 'B04_nir', 'B05_swir1', 'B06_swir2',
+  'NDVI', 'LSWI', 'EVI', 'FLOOD_IDX'
+];
+
+var PHENO_PHASES = [
+  {id: 0, prefix: 'P0_', name: 'bare_soil',     startDOY: 100, endDOY: 124},
+  {id: 1, prefix: 'P1_', name: 'transplanting', startDOY: 125, endDOY: 160},
+  {id: 2, prefix: 'P2_', name: 'growth',        startDOY: 185, endDOY: 240},
+  {id: 3, prefix: 'P3_', name: 'maturity',      startDOY: 260, endDOY: 295}
+];
+
+// 2. Load Grids, Exported Feature Samples, DEM Slope & Cropland Mask
+var grids = ee.FeatureCollection(CONFIG.gridAsset);
+var gridBounds = grids.geometry().bounds();
+
+var sampleFeatures = ee.FeatureCollection(CONFIG.sampleFeatAsset);
+print('Total Exported Feature Samples:', sampleFeatures.size());
+
+var dem = ee.ImageCollection('COPERNICUS/DEM/GLO30_2024_1').select('DEM').mosaic();
+var slope = ee.Terrain.slope(dem).rename('slope').float();
+
+var croplandRaw = ee.Image(CONFIG.croplandAsset);
+var croplandCAS = croplandRaw.eq(11).or(croplandRaw.eq(12));
+var croplandBuffered60m = croplandCAS.focal_max(60, 'circle', 'meters').selfMask();
+
+// 3. HLS L30 Preprocessing & Spectral Indices
+function cloudMaskHLS(img) {
+  var qa = img.select('Fmask');
+  var mask = qa.bitwiseAnd(1 << 1).eq(0)
+               .and(qa.bitwiseAnd(1 << 3).eq(0));
+  var maskByBlue = img.select('B2').lte(0.2);
+  return img.updateMask(mask).updateMask(maskByBlue)
+            .select(HLSL30_BANDS, STD_NAMES)
+            .float();
+}
+
+function addIndices(img) {
+  var ndvi = img.normalizedDifference(['B04_nir', 'B03_red']).rename('NDVI');
+  var lswi = img.normalizedDifference(['B04_nir', 'B05_swir1']).rename('LSWI');
+  var evi = img.expression(
+    '2.5 * ((NIR - RED) / (NIR + 6.0 * RED - 7.5 * BLUE + 1.0))', {
+      'NIR': img.select('B04_nir'),
+      'RED': img.select('B03_red'),
+      'BLUE': img.select('B01_blue')
+    }).rename('EVI');
+  var floodIdx = lswi.subtract(ndvi).rename('FLOOD_IDX');
+  return img.addBands([ndvi, lswi, evi, floodIdx]).float();
+}
+
+var hlsCol = ee.ImageCollection('NASA/HLS/HLSL30/v002')
+  .filterBounds(gridBounds)
+  .filter(ee.Filter.calendarRange(CONFIG.year, CONFIG.year, 'year'))
+  .filter(ee.Filter.calendarRange(4, 11, 'month'))
+  .map(cloudMaskHLS)
+  .map(addIndices);
+
+// Whole-season percentiles (30 bands)
+var imgPerFea = hlsCol.reduce(ee.Reducer.percentile([20, 50, 80])).float();
+var perBandNames = imgPerFea.bandNames();
+
+// 4. Train 4 Independent Phase-Specific GBDT Classifiers & Predict
+// GEE automatically tiles inference over the viewport and during Export.image.toAsset
+var phaseProbImages = PHENO_PHASES.map(function(phase) {
+  var phaseBandNames = CLA_BANDS.map(function(b) { return phase.prefix + b; });
+  // var inputProps = ee.List(phaseBandNames).cat(perBandNames).cat(['slope']);
+  var inputProps = ee.List(phaseBandNames).cat(['slope']);
+
+  // Filter out samples where this phase had cloud/missing data (assigned 0 in Step 2A)
+  var validSamples = sampleFeatures.filter(ee.Filter.gt(phase.prefix + 'B04_nir', 0));
+  print(phase.prefix + phase.name + ' Valid Training Samples:', validSamples.size());
+
+  // Train GBDT for this phase
+  var clf = ee.Classifier.smileGradientTreeBoost({
+    numberOfTrees: 100,
+    shrinkage: 0.05,
+    maxNodes: 30,
+    seed: 42 + phase.id
+  }).setOutputMode('PROBABILITY').train({
+    features: validSamples,
+    classProperty: 'landcover',
+    inputProperties: inputProps
+  });
+
+  // Build 41-band image for this phase (NO gap-filling, masked by 60m buffered cropland)
+  var phaseImg = hlsCol.filter(ee.Filter.dayOfYear(phase.startDOY, phase.endDOY))
+    .median()
+    .select(CLA_BANDS, phaseBandNames)
+    // .addBands(imgPerFea)
+    .addBands(slope)
+    .updateMask(croplandBuffered60m)
+    .float();
+
+  // Predict probability (0 - 1) and rename consistently for multi-phase mean
+  return phaseImg.classify(clf).rename('prob_phase');
+});
+
+// 5. Multi-Phase Ensemble Mean Probability (0 - 100) & Binary Rice Map
+var probStage2 = ee.ImageCollection.fromImages(phaseProbImages)
+  .mean()
+  .multiply(100)
+  .uint8()
+  .rename('prob_Stage2_Local');
+
+var riceMapStage2 = probStage2.gt(CONFIG.probThreshold).updateMask(croplandCAS)
+  .selfMask()
+  .rename('rice');
